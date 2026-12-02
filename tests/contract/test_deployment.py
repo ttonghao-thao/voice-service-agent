@@ -139,6 +139,7 @@ def test_cloud_environment_template_cannot_enable_development_fallbacks():
         "WEB_TLS_CERT_FILE",
         "WEB_TLS_KEY_FILE",
         "API_CA_BUNDLE_FILE",
+        "TLS_ACME_WEBROOT",
         "POSTGRES_PASSWORD",
         "REDIS_PASSWORD",
         "KNOWLEDGE_BASE_IDS",

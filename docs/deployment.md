@@ -1,53 +1,73 @@
 # 云端容器部署手册
 
-默认部署 Sophon Live。以下命令在部署机项目目录执行。服务器需有仓库读取权限、Docker Engine、Compose 2.20 或更新版本及 Buildx。[Ubuntu 安装说明](https://docs.docker.com/engine/install/ubuntu/#install-using-the-apt-repository)
+在 Ubuntu 22.04+ 云主机上使用具有仓库读取权限的部署账号。需要 Docker Engine、Compose 2.20+、Buildx、Python 3、OpenSSL 3+、ca-certificates、systemd 和 Certbot 5.4+ 或 snapd。放通公网 TCP 80（签发与续期）、8087、7880、7881 和 UDP 7882。[Docker 安装说明](https://docs.docker.com/engine/install/ubuntu/#install-using-the-apt-repository)
 
-## 第一步：获取仓库代码
+## 第一步：获取代码并填写 .env
 
-首次部署运行：
+首次部署运行以下命令。已有目录按[升级与备份](#升级与备份)更新并保留现有密码与配置。
 
 ```sh
+cd /www/wwwroot
 git clone --branch main git@github.com:ttonghao-thao/voice-service-agent.git
 cd voice-service-agent
-```
-
-升级时进入已有仓库，在 `main` 上用 `git status --short` 检查本地改动。先保存现有配置并记下目录。曾直接修改 Compose 的 API CA 挂载时，按[旧部署 CA 迁移](#旧部署-ca-迁移)处理后再执行 `git pull --ff-only origin main`。
-
-```sh
-vsa_backup="$(mktemp -d "$HOME/voice-service-backup.XXXXXXXX")"
-install -m 600 .env "$vsa_backup/.env"
-cp deploy/compose.production.yaml "$vsa_backup/compose.yaml"
-if [ -f deploy/compose.api-ca.yaml ]; then
-  cp deploy/compose.api-ca.yaml "$vsa_backup/compose.api-ca.yaml"
-fi
-printf '%s\n' "$vsa_backup"
-```
-
-## 第二步：准备配置并制作镜像
-
-开放 `8087/TCP`（门户）、`7880/TCP`（LiveKit 信令）、`7881/TCP` 和 `7882/UDP`（媒体）。公开部署采用 [Certbot webroot](#公网证书与续期)，域名和公网 IPv4 共用 `80/TCP` 的 HTTP-01 流程。已有覆盖访问地址的公信证书可直接填路径。门户和 LiveKit 信令共用证书，浏览器麦克风使用 HTTPS。[麦克风安全上下文](https://developer.mozilla.org/en-US/docs/Web/API/MediaDevices/getUserMedia)
-
-### 填写 `.env`
-
-**首次创建配置**时，复制模板。用下方随机值命令生成四个不同的值，填入 `POSTGRES_PASSWORD`、`REDIS_PASSWORD`、`LIVEKIT_API_KEY`、`LIVEKIT_API_SECRET`。升级保留现有密码。
-
-```sh
-cp -n .env.example .env
-chmod 600 .env
-openssl rand -hex 32
-```
-
-按下表和 [配置模板](../.env.example) 填写实际配置。
-
-```sh
+test -e .env || install -m 600 .env.example .env
 nano .env
 ```
 
+填写实际的 `PUBLIC_ORIGIN=https://主机:8087`、`LIVEKIT_URL=wss://主机:7880`、`LIVEKIT_NODE_IP`、数据库与 LiveKit 凭据、Sophon、Router 和已启用查询服务的参数。四项随机凭据分别使用 `openssl rand -hex 32` 生成。填写规则见[配置字段](#配置字段)。
+
+## 第二步：准备公网证书
+
+公网 80 端口空闲时将 `TLS_ACME_WEBROOT` 留空。已有 Nginx 或宝塔站点占用 80 时，将它填为实际对该主机提供 `/.well-known/acme-challenge/` 的网站根目录。域名或公网 IPv4 必须能从公网完成 HTTP-01。[已有站点配置](#配置-http-01)
+
+```sh
+sudo ./scripts/ensure-tls.sh
+```
+
+脚本读取仓库根目录的 `.env`，验证门户及 Sophon LiveKit 的证书身份、私钥配对、公信链和剩余有效期（至少 48 小时）。可用时直接复用。需要签发时使用 Certbot，必要时通过 snap 安装或更新。新证书验证通过后切换到 `/var/lib/voice-service-agent/tls/current`，自动写回 `WEB_TLS_CERT_FILE` 与 `WEB_TLS_KEY_FILE`。脚本清理其管理目录内已被替换的证书版本。其他站点或旧部署指定的外部证书文件仍归原管理方。首次 ACME 注册使用无邮箱账户并接受 Let's Encrypt 服务条款。[公网 IPv4 签发](https://letsencrypt.org/2026/03/11/shorter-certs-certbot/)
+
+同一次命令安装并启用 systemd 续期定时器。入口校验与续期使用同一 `.env`。API 出站访问的私有根按[私有 CA 与 API 信任](#私有-ca-与-api-信任)配置，公网入口签发使用独立目录。
+
+## 第三步：制作镜像
+
+以下命令在项目根目录执行。两张镜像都构建成功后把同一标签写入 `.env`。[API 镜像的依赖下载](#api-镜像的依赖下载)
+
+```sh
+(
+  set -eu
+  vsa_image_tag="$(git rev-parse --short=12 HEAD)-$(date -u +%Y%m%d%H%M%S)"
+  sudo docker buildx build --load -f deploy/Dockerfile.api -t "voice-service-agent-api:$vsa_image_tag" .
+  sudo docker buildx build --load -f deploy/Dockerfile.web -t "voice-service-agent-web:$vsa_image_tag" .
+  sed -i "s/^IMAGE_TAG=.*/IMAGE_TAG=$vsa_image_tag/" .env
+)
+```
+
+## 第四步：启动服务
+
+已有部署升级时先[备份数据库](#升级前备份数据库)。启动脚本检查配置、启动基础服务、执行 Alembic 迁移并等待 API 和 Web 健康。
+
+```sh
+sudo ./scripts/deploy-cloud.sh .env
+```
+
+### 访问 URL 验证
+
+将以下示例换成实际域名或公网 IPv4，从使用默认系统信任的设备执行。
+
+```sh
+curl -fsS --max-time 15 https://voice.example.com:8087/health/ready
+curl -fsS --max-time 15 https://voice.example.com:7880/
+```
+
+门户应返回 `"status":"ready"` 及已启用的查询，LiveKit 根路径应返回 `OK`。按 [Sophon 容器内检查](validation.md#sophon-live-验证)核对 API TLS 和凭据，再在门户点击 **Start call** 并允许使用麦克风，确认 **Voice ready**、双向音频和查询。[浏览器检查](validation.md#上线时的浏览器检查)
+
+## 配置字段
+
 | 修改位置 | 填写内容 |
 | --- | --- |
-| `IMAGE_TAG` | API 与 Web 镜像共同使用的标签，下文制作镜像时写入 |
+| `IMAGE_TAG` | API 与 Web 镜像共同使用的标签，第三步制作镜像时写入 |
 | `PUBLIC_ORIGIN` | 门户的 HTTPS origin。填实际域名或公网 IPv4 和 `8087`，省略路径和末尾 `/` |
-| `WEB_TLS_CERT_FILE`、`WEB_TLS_KEY_FILE` | 主机上的证书链和服务端私钥绝对路径。Certbot 默认为 `/etc/letsencrypt/live/voice.example.com/fullchain.pem` 和同目录的 `privkey.pem` |
+| `WEB_TLS_CERT_FILE`、`WEB_TLS_KEY_FILE` | 模板指向项目管理的公信证书。复用已有公信证书时填主机上的证书链和服务端私钥绝对路径 |
 | `API_CA_BUNDLE_FILE` | 默认留空使用系统信任。API 连接私有 CA 签发的服务时填[合并 CA bundle](#私有-ca-与-api-信任)的主机绝对路径 |
 | `POSTGRES_PASSWORD`、`REDIS_PASSWORD` | 各服务的 URL-safe 密码。已有数据卷继续使用原部署值 |
 | `VOICE_PROVIDER` | 模板为 `sophon_live`。切换 `nvidia` 见[兼容后端](#nvidia-兼容后端) |
@@ -92,41 +112,17 @@ nano .env
 
 需要后台工具管理 API 时，在 `.env` 单独设置 `TOOLS_ADMIN_API_KEY`。该接口默认关闭。[后台配置契约](interfaces/voice-tools.md#2-后台配置与刷新)
 
-### 制作镜像
-
-两张镜像共用写入 `.env` 的 `IMAGE_TAG`。下载失败时按 [API 镜像的依赖下载](#api-镜像的依赖下载)处理。
-
-```sh
-vsa_image_tag="$(git rev-parse --short=12 HEAD)-$(date -u +%Y%m%d%H%M%S)"
-sed -i "s/^IMAGE_TAG=.*/IMAGE_TAG=$vsa_image_tag/" .env
-sudo docker buildx build --load -f deploy/Dockerfile.api -t "voice-service-agent-api:$vsa_image_tag" .
-sudo docker buildx build --load -f deploy/Dockerfile.web -t "voice-service-agent-web:$vsa_image_tag" .
-```
-
-## 第三步：启动服务
-
-发布新版本的已有部署先[备份数据库](#升级前备份数据库)。首次部署直接启动。
-
-```sh
-sudo ./scripts/deploy-cloud.sh .env
-```
-
-脚本检查配置、启动 PostgreSQL/Redis/LiveKit、执行 Alembic 迁移，再检查 API 和 Web。默认 Sophon 部署预期五个常驻服务为 healthy。仅修改运行配置时沿用 `IMAGE_TAG`。证书续期按[自动续期](#自动续期)加载证书。
-
-## 第四步：访问 URL 验证
-
-将以下示例换成实际域名或公网 IPv4，从使用默认系统信任的设备执行。
-
-```sh
-curl -fsS --max-time 15 https://voice.example.com:8087/health/ready
-curl -fsS --max-time 15 https://voice.example.com:7880/
-```
-
-门户应返回 `"status":"ready"` 及已启用的查询，LiveKit 根路径应返回 `OK`。按 [Sophon 容器内检查](validation.md#sophon-live-验证)核对 API TLS 和凭据，再在门户点击 **Start call** 并允许使用麦克风，确认 **Voice ready**、双向音频和查询。[浏览器检查](validation.md#上线时的浏览器检查)
-
 ## 公网证书与续期
 
-域名证书覆盖 DNS 名称，公网 IPv4 证书覆盖 IP SAN。两者的公信链由客户端系统验证。域名解析须指向提供验证文件的公网入口，公网 IPv4 直接验证该地址。HTTP-01 使用公网 `80/TCP`，门户和 LiveKit 使用各自的 HTTPS/WSS 端口。[HTTP-01 验证规则](https://letsencrypt.org/docs/challenge-types/#http-01-challenge)
+### 自动续期
+
+定时器每 12 小时检查证书，失败可从日志查看原因并重试。Web 运行时按需重建以重新绑定更新后的证书，重建可能中断现有通话。安装定时器的仓库和配置应由受信任的部署管理员控制。
+
+```sh
+vsa_unit="voice-service-agent-tls@$(systemd-escape --path "$(pwd -P)")"
+systemctl list-timers --all "$vsa_unit.timer"
+sudo journalctl -u "$vsa_unit.service" -n 30 --no-pager
+```
 
 ### 配置 HTTP-01
 
@@ -154,57 +150,24 @@ sudo nginx -t && sudo nginx -s reload
 
 从外网运行 `curl -fsS http://voice.example.com/.well-known/acme-challenge/voice-check`，将地址换成实际域名或公网 IPv4，预期返回 `acme-ready`。
 
-### 签发证书
-
-统一使用 Certbot **5.4 或更新版本**以支持公网 IPv4 的 `webroot`。Ubuntu 可用 `sudo snap install --classic certbot`，通过 `/snap/bin/certbot --version` 核对版本。将下方 `vsa_certbot` 设为实际可执行文件路径。[Certbot 安装](https://certbot.eff.org/instructions?os=snap&ws=other) · [IP 签发说明](https://letsencrypt.org/2026/03/11/shorter-certs-certbot)
-
-```sh
-vsa_certbot=/snap/bin/certbot
-```
-
-访问地址为域名时执行下面的命令。
-
-```sh
-sudo "$vsa_certbot" certonly --webroot -w /var/www/letsencrypt \
-  --cert-name "$vsa_tls_host" -d "$vsa_tls_host"
-```
-
-访问地址为公网 IPv4 时执行下面的命令。
-
-```sh
-sudo "$vsa_certbot" certonly --webroot -w /var/www/letsencrypt \
-  --preferred-profile shortlived --cert-name "$vsa_tls_host" --ip-address "$vsa_tls_host"
-```
-
-将 `.env` 的 `PUBLIC_ORIGIN` 和 `LIVEKIT_URL` 设为证书覆盖的地址。证书链使用 `/etc/letsencrypt/live/<cert-name>/fullchain.pem`，私钥使用同目录的 `privkey.pem`。现有 `server.crt`、`server.key` 可通过指向这两个文件的链接跟随续期。
-
-### 自动续期
-
-公信 IP 证书有效期为 160 小时。在项目根目录使用上一步的变量配置续期钩子。证书按文件挂载，续期成功后重建 Web 以加载新证书，进行中的通话会断开。[IP 证书有效期](https://letsencrypt.org/2026/01/15/6day-and-ip-general-availability) · [Certbot 续期](https://eff-certbot.readthedocs.io/en/stable/using.html#renewing-certificates)
-
-```sh
-vsa_project_dir=$(pwd -P)
-sudo install -d -m 0755 /etc/letsencrypt/renewal-hooks/deploy
-sudo tee /etc/letsencrypt/renewal-hooks/deploy/voice-service-web >/dev/null <<EOF
-#!/bin/sh
-set -eu
-[ "\${RENEWED_LINEAGE:-}" = '/etc/letsencrypt/live/$vsa_tls_host' ] || exit 0
-cd '$vsa_project_dir'
-exec docker compose --env-file .env --profile sophon -f deploy/compose.production.yaml up -d --no-deps --force-recreate --wait web
-EOF
-sudo chmod 0755 /etc/letsencrypt/renewal-hooks/deploy/voice-service-web
-sudo "$vsa_certbot" renew --cert-name "$vsa_tls_host" --dry-run
-systemctl list-timers --all | grep certbot
-```
-
-确认续期模拟通过且 Certbot 定时任务已启用。首次部署继续[启动服务](#第三步启动服务)。运行中的站点切换证书时，更新 `.env` 后运行同一钩子，再[验证入口](#第四步访问-url-验证)。
-
-```sh
-sudo env RENEWED_LINEAGE="/etc/letsencrypt/live/$vsa_tls_host" \
-  /etc/letsencrypt/renewal-hooks/deploy/voice-service-web
-```
-
 ## 需要时执行
+
+### 升级与备份
+
+升级时进入已有仓库，在 `main` 上用 `git status --short` 检查本地改动。先保存现有配置并记下目录。曾直接修改 Compose 的 API CA 挂载时，按[旧部署 CA 迁移](#旧部署-ca-迁移)处理后再执行 `git pull --ff-only origin main`。
+
+```sh
+vsa_backup="$(mktemp -d "$HOME/voice-service-backup.XXXXXXXX")"
+install -m 600 .env "$vsa_backup/.env"
+cp deploy/compose.production.yaml "$vsa_backup/compose.yaml"
+if [ -f deploy/compose.api-ca.yaml ]; then
+  cp deploy/compose.api-ca.yaml "$vsa_backup/compose.api-ca.yaml"
+fi
+printf '%s\n' "$vsa_backup"
+```
+
+
+已有主机备份后执行 `git pull --ff-only origin main`，再核对 `.env`。
 
 ### 私有 CA 与 API 信任
 
@@ -214,7 +177,7 @@ sudo env RENEWED_LINEAGE="/etc/letsencrypt/live/$vsa_tls_host" \
 API_CA_BUNDLE_FILE=/etc/voice-tls/ca-bundle.pem
 ```
 
-用[标准启动命令](#第三步启动服务)应用配置。脚本选择 [Compose CA 配置](../deploy/compose.api-ca.yaml)，将文件只读挂载给 API 并设置 `SSL_CERT_FILE`。为空时使用镜像内的系统信任。受控门户使用私有 CA 时，客户端需信任该私有根。
+用[标准启动命令](#第四步启动服务)应用配置。脚本选择 [Compose CA 配置](../deploy/compose.api-ca.yaml)，将文件只读挂载给 API 并设置 `SSL_CERT_FILE`。为空时使用镜像内的系统信任。受控门户使用私有 CA 时，客户端需信任该私有根。
 
 按原路径替换 CA bundle 后，用以下命令重建读该文件的 API。
 
@@ -273,7 +236,7 @@ timeout = 60
 retries = 5
 ```
 
-将路径换成部署机上的实际配置。构建过程通过 `pip_config` 读取该文件，使用代理 CA 时可以同时传入 `--secret id=proxy_ca,src=/实际路径/ca-bundle.crt`。[BuildKit 构建 Secret](https://docs.docker.com/build/building/secrets/)
+将第三步命令块中的 API 构建行替换为下面的命令，使用部署机上的实际路径执行整个命令块。构建过程通过 `pip_config` 读取该文件，使用代理 CA 时可以同时传入 `--secret id=proxy_ca,src=/实际路径/ca-bundle.crt`。[BuildKit 构建 Secret](https://docs.docker.com/build/building/secrets/)
 
 ```sh
 sudo docker buildx build --progress=plain --load \
@@ -283,7 +246,7 @@ sudo docker buildx build --progress=plain --load \
 
 ### 升级前备份数据库
 
-通知用户结束通话后暂停 API/Web，备份当前数据库及迁移版本。重新登录后将 `vsa_backup` 设为第一步打印的目录。
+通知用户结束通话后暂停 API/Web，备份当前数据库及迁移版本。重新登录后将 `vsa_backup` 设为升级备份时打印的目录。
 
 ```sh
 test -s "$vsa_backup/.env" &&
@@ -313,7 +276,7 @@ sudo docker compose --env-file .env --profile sophon -f deploy/compose.productio
 
 ### 回滚应用
 
-使用[备份的配置](#第一步获取仓库代码)和本机旧镜像恢复 API/Web。命令先核对数据库迁移版本。如果版本不同，由维护人员根据备份处理。重新登录后将 `vsa_backup` 设为实际备份目录。
+使用[备份的配置](#升级与备份)和本机旧镜像恢复 API/Web。命令先核对数据库迁移版本。如果版本不同，由维护人员根据备份处理。重新登录后将 `vsa_backup` 设为实际备份目录。
 
 ```sh
 (

@@ -1,0 +1,10 @@
+[Unit]
+Description=Check Voice Service Agent TLS twice daily for %f
+
+[Timer]
+OnCalendar=*-*-* 00,12:00:00
+RandomizedDelaySec=15min
+Persistent=true
+
+[Install]
+WantedBy=timers.target

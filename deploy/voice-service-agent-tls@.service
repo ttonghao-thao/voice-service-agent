@@ -1,0 +1,9 @@
+[Unit]
+Description=Check Voice Service Agent TLS for %f
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+WorkingDirectory=%f
+ExecStart=/bin/sh -c 'exec ./scripts/ensure-tls.sh --scheduled'
