@@ -1,6 +1,14 @@
 # 云端容器部署手册
 
-在 Ubuntu 22.04+ 云主机上使用具有仓库读取权限的部署账号。需要 Docker Engine、Compose 2.20+、Buildx、Python 3、OpenSSL 3+、ca-certificates、systemd 和 Certbot 5.4+ 或 snapd。放通公网 TCP 80（签发与续期）、8087、7880、7881 和 UDP 7882。[Docker 安装说明](https://docs.docker.com/engine/install/ubuntu/#install-using-the-apt-repository)
+应用和部署脚本均无 Ubuntu 版本检查。已验证的宿主环境为 **Ubuntu 26.04**，验证范围是隔离环境中的 IPv4 测试 CA 签发、证书复用、systemd 定时器及 Web 测试容器换证。Ubuntu 22.04 未单独验收。[验证记录](validation.md)
+
+| 在宿主机执行的操作 | 实际依赖 |
+| --- | --- |
+| 获取、构建、启动应用 | Git 及仓库读取权限、Linux 容器环境、Docker Engine 和 Compose v2（部署基线 2.20+）。本机构建镜像时需要 Buildx。启动脚本使用 sh、awk、sed、grep 等系统工具，Python/API 和 Web 依赖在镜像内。[启动脚本](../scripts/deploy-cloud.sh) |
+| 使用项目脚本管理公网证书 | root 权限、Python 3.10+（使用 `zip(strict=True)`）、OpenSSL 3+（使用 `verify -no-CAstore`）、systemd 及 `systemd-escape`。校验依赖 Debian/Ubuntu 的 `/etc/ca-certificates.conf` 和 `/usr/share/ca-certificates/mozilla/`。签发时使用 Certbot 5.4+，仅自动安装或更新 Certbot 的分支用到 snapd。[证书实现](../scripts/ensure_tls.py) · [定时器安装](../scripts/ensure-tls.sh) |
+| 使用运维平台提供的证书 | 在 `.env` 填写可读的证书链与私钥绝对路径，由平台续期并触发 Web 加载。可直接进入镜像构建和应用启动步骤。其他 Linux 发行版的根证书布局或服务管理器不匹配时可采用此方式。[共享证书操作](#同机多个项目的证书) |
+
+放通业务端口 TCP 8087、7880、7881 和 UDP 7882。使用 HTTP-01 签发或续期时，公网 TCP 80 须能到达提供挑战文件的入口。
 
 ## 第一步：获取代码并填写 .env
 
@@ -17,6 +25,8 @@ nano .env
 填写实际的 `PUBLIC_ORIGIN=https://主机:8087`、`LIVEKIT_URL=wss://主机:7880`、`LIVEKIT_NODE_IP`、数据库与 LiveKit 凭据、Sophon、Router 和已启用查询服务的参数。四项随机凭据分别使用 `openssl rand -hex 32` 生成。填写规则见[配置字段](#配置字段)。
 
 ## 第二步：准备公网证书
+
+以下命令用于由本项目管理证书的部署。已有统一证书管理平台时按[同机多个项目的证书](#同机多个项目的证书)配置。
 
 公网 80 端口空闲时将 `TLS_ACME_WEBROOT` 留空。已有 Nginx 或宝塔站点占用 80 时，将它填为实际对该主机提供 `/.well-known/acme-challenge/` 的网站根目录。域名或公网 IPv4 必须能从公网完成 HTTP-01。[已有站点配置](#配置-http-01)
 
@@ -114,6 +124,38 @@ curl -fsS --max-time 15 https://voice.example.com:7880/
 
 ## 公网证书与续期
 
+### 同机多个项目的证书
+
+按客户端实际访问的域名或 IP 判断。门户 `8087` 与 LiveKit `7880` 使用同一主机名或同一公网 IP 时，可共用证书。多个域名要共用时，证书的 SAN 必须覆盖每个名称。客户端直接用 IP 连接时，需要匹配的 IP SAN。不同项目有独立域名、管理员或私钥权限边界时，分别签发和保管更合适。不同证书可由同一个 80 端口的 HTTP 入口按站点提供挑战文件。[TLS 服务身份](https://datatracker.ietf.org/doc/html/rfc9525#section-6)
+
+**共享证书指定一个续期方。** 若宝塔、宿主 Nginx 的 Certbot 或其他运维平台已管理证书，在本项目 `.env` 中把 `WEB_TLS_CERT_FILE` 和 `WEB_TLS_KEY_FILE` 指向该管理方提供的稳定绝对路径（例如同一 lineage 下的 `fullchain.pem` 和 `privkey.pem`）。让 Compose 只读挂载这两个文件。首次部署跳过 `ensure-tls.sh`。此脚本会对临期或无效证书另行签发并切换本项目路径。
+
+已有部署从项目定时器切换为平台管理时，先在原项目目录执行以下命令。仅在已安装该定时器时执行。等正在进行的检查结束，再修改 `.env` 并重建 Web。
+
+```sh
+vsa_tls_unit="voice-service-agent-tls@$(systemd-escape --path "$(pwd -P)")"
+sudo systemctl disable --now "$vsa_tls_unit.timer"
+while vsa_tls_state=$(systemctl show -p ActiveState --value "$vsa_tls_unit.service"); do
+  case "$vsa_tls_state" in inactive|failed) break ;; esac
+  sleep 1
+done
+```
+
+在共享证书管理方的**续期成功钩子**中，仅针对本证书执行下列命令，并通知其他使用者各自重新加载。将目录换为实际部署路径。Web 使用单文件 bind mount，重建后才能可靠地读取原子替换的新文件。维护窗口里已停止的 Web 由启动步骤恢复。
+
+```sh
+(
+  set -eu
+  cd /www/wwwroot/voice-service-agent
+  web_id=$(sudo docker compose --env-file .env -f deploy/compose.production.yaml ps --status running -q web)
+  if [ -n "$web_id" ]; then
+    sudo docker compose --env-file .env -f deploy/compose.production.yaml up -d --no-deps --force-recreate --wait web
+  fi
+)
+```
+
+若各项目独立管理证书，每个管理方维护自己的证书目录和续期任务。本项目的 `/var/lib/voice-service-agent/tls`、Compose 项目名和宿主端口按单实例设计。其他项目应使用各自的目录和端口。项目定时器只检查本项目的 Web。若决定让其他应用消费这里的证书，它们也需要自行检测更新并加载。
+
 ### 自动续期
 
 定时器每 12 小时检查证书，失败可从日志查看原因并重试。Web 运行时按需重建以重新绑定更新后的证书，重建可能中断现有通话。安装定时器的仓库和配置应由受信任的部署管理员控制。
@@ -154,11 +196,12 @@ sudo nginx -t && sudo nginx -s reload
 
 ### 升级与备份
 
-升级时进入已有仓库，在 `main` 上用 `git status --short` 检查本地改动。先保存现有配置并记下目录。曾直接修改 Compose 的 API CA 挂载时，按[旧部署 CA 迁移](#旧部署-ca-迁移)处理后再执行 `git pull --ff-only origin main`。
+升级时进入已有仓库，在 `main` 上用 `git status --short` 检查本地改动。执行下列备份并记下输出目录，再处理现场改动。曾直接修改 Compose 的 API CA 挂载时，按[旧部署 CA 迁移](#旧部署-ca-迁移)处理后再执行 `git pull --ff-only origin main`。
 
 ```sh
 vsa_backup="$(mktemp -d "$HOME/voice-service-backup.XXXXXXXX")"
 install -m 600 .env "$vsa_backup/.env"
+git rev-parse HEAD > "$vsa_backup/git-revision"
 cp deploy/compose.production.yaml "$vsa_backup/compose.yaml"
 if [ -f deploy/compose.api-ca.yaml ]; then
   cp deploy/compose.api-ca.yaml "$vsa_backup/compose.api-ca.yaml"
@@ -166,8 +209,19 @@ fi
 printf '%s\n' "$vsa_backup"
 ```
 
+**后续版本按以下顺序升级。** 保留已有仓库、数据库卷、生产凭据、证书路径和旧版本 API/Web 镜像，直至新版本通过验收。
 
-已有主机备份后执行 `git pull --ff-only origin main`，再核对 `.env`。
+1. 在已有仓库的 `main` 分支完成上面的配置备份。若使用项目证书定时器，维护期间按[定时器停用命令](#同机多个项目的证书)暂停它，避免升级途中重建 Web。平台管理的证书随平台续期。
+2. 获取新版本，比较新旧模板。按差异手动将本次需要的配置加入现有 `.env`，沿用已有密码和证书管理方。若快进失败，先处理现场改动再继续。
+
+```sh
+git pull --ff-only origin main && git diff "$(cat "$vsa_backup/git-revision")" HEAD -- .env.example
+```
+
+3. 执行[第三步的完整构建命令](#第三步制作镜像)。它为本次发布生成新标签，两张镜像构建成功后才更新 `IMAGE_TAG`。若在停止服务前放弃发布，恢复备份的 `.env`。原先使用项目定时器的部署重新启用该定时器。
+4. 进入维护窗口，按[数据库备份命令](#升级前备份数据库)停止 Web/API，保存 Alembic revision 与 PostgreSQL dump，确认 `pg_restore --list` 成功后再迁移。
+5. 项目自管证书时运行 `sudo ./scripts/ensure-tls.sh`，它会复核证书并恢复定时器。共享证书沿用平台路径和续期钩子。运行 `sudo ./scripts/deploy-cloud.sh .env` 执行迁移、启动和健康检查。
+6. 按[访问验证](#访问-url-验证)确认门户 ready、LiveKit 入口和浏览器通话。启动或验证失败时保留备份与日志，按[回滚应用](#回滚应用)比对数据库 revision。revision 相同可切回对应旧镜像和配置。不同则停止应用回滚，先按数据库恢复方案评估备份及迁移后的写入。
 
 ### 私有 CA 与 API 信任
 
@@ -249,16 +303,20 @@ sudo docker buildx build --progress=plain --load \
 通知用户结束通话后暂停 API/Web，备份当前数据库及迁移版本。重新登录后将 `vsa_backup` 设为升级备份时打印的目录。
 
 ```sh
-test -s "$vsa_backup/.env" &&
-sudo docker compose --env-file .env --profile sophon -f deploy/compose.production.yaml stop -t 30 web api &&
-sudo docker compose --env-file .env --profile sophon -f deploy/compose.production.yaml exec -T postgres \
-  psql -X -v ON_ERROR_STOP=1 -U voice_service -d voice_service -Atc 'SELECT version_num FROM alembic_version ORDER BY 1' \
-  > "$vsa_backup/alembic.txt" &&
-test -s "$vsa_backup/alembic.txt" &&
-sudo docker compose --env-file .env --profile sophon -f deploy/compose.production.yaml exec -T postgres \
-  pg_dump -U voice_service -d voice_service -Fc > "$vsa_backup/postgres.dump" &&
-sudo docker compose --env-file .env --profile sophon -f deploy/compose.production.yaml exec -T postgres \
-  pg_restore --list < "$vsa_backup/postgres.dump"
+(
+  set -eu
+  test -s "$vsa_backup/.env"
+  old_compose() {
+    sudo env DEPLOY_ENV_FILE="$vsa_backup/.env" docker compose --env-file "$vsa_backup/.env" \
+      --profile sophon -f "$vsa_backup/compose.yaml" "$@"
+  }
+  old_compose stop -t 30 web api
+  old_compose exec -T postgres psql -X -v ON_ERROR_STOP=1 -U voice_service -d voice_service -Atc \
+    'SELECT version_num FROM alembic_version ORDER BY 1' > "$vsa_backup/alembic.txt"
+  test -s "$vsa_backup/alembic.txt"
+  old_compose exec -T postgres pg_dump -U voice_service -d voice_service -Fc > "$vsa_backup/postgres.dump"
+  old_compose exec -T postgres pg_restore --list < "$vsa_backup/postgres.dump"
+)
 ```
 
 ### 日志与 Start call
